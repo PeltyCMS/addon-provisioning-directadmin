@@ -8,6 +8,8 @@
 //!   (user from server setting `username`, default `root`).
 //! * Plesk, REST API key, header `X-API-Key`.
 //! * DirectAdmin, login key; HTTP Basic `<username>:<key>`, `?json=yes`.
+//!   Client login (`sso_url`): optional `sso_url` template, else WHMCS-style
+//!   one-time login hash via `CMD_API_LOGIN_KEYS` (`type=one_time_url`).
 //! * CyberPanel, admin password; JSON `adminUser`/`adminPass`.
 //! * HestiaCP, `access_key:secret_key` hash, form API with `returncode`.
 //! * ISPConfig, remote user password; JSON remote API with session login.
@@ -74,6 +76,36 @@ async fn da(server: &ServerConn, cmd: &str, args: &[(&str, &str)]) -> ProvisionR
     Ok(r)
 }
 
+fn login_url_from_response(r: &Value) -> Option<String> {
+    for key in ["details", "url"] {
+        if let Some(u) = r.get(key).and_then(Value::as_str).map(str::trim) {
+            if u.starts_with("https://") || u.starts_with("http://") {
+                return Some(u.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// One-time impersonation URL: `admin|enduser` with the reseller API user.
+async fn one_time_login_url(server: &ServerConn, end_user: &str) -> ProvisionResult<String> {
+    let impersonate = format!("{}|{end_user}", user(server, "admin"));
+    let r = da(
+        server,
+        "CMD_API_LOGIN_KEYS",
+        &[
+            ("action", "create"),
+            ("type", "one_time_url"),
+            ("user", &impersonate),
+            ("login_keys_notify_on_creation", "0"),
+            ("expiry", "30m"),
+        ],
+    )
+    .await?;
+    login_url_from_response(&r)
+        .ok_or_else(|| ProvisionError::Transient("DirectAdmin returned no login URL".into()))
+}
+
 impl DirectAdmin {
     fn id(&self) -> &'static str {
         "directadmin"
@@ -104,7 +136,7 @@ impl ProvisioningModule for DirectAdmin {
     }
 
     fn custom_actions(&self) -> &'static [&'static str] {
-        &["change_password"]
+        &["change_password", "login"]
     }
 
     fn test_connection<'a>(&'a self, server: &'a ServerConn) -> BoxFuture<'a, ProvisionResult<()>> {
@@ -249,6 +281,10 @@ impl ProvisioningModule for DirectAdmin {
                     .map(|_| ())?;
                     Ok(json!({ "password": pw }))
                 }
+                "login" => {
+                    let url = one_time_login_url(server, u).await?;
+                    Ok(json!({ "url": url }))
+                }
                 _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
             }
         })
@@ -260,6 +296,37 @@ impl ProvisioningModule for DirectAdmin {
         svc: &'a ServiceCtx,
         token: &'a str,
     ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
-        Box::pin(async move { Ok(pelty_provisioning::sso::template_url(server, svc, token)) })
+        Box::pin(async move {
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            let u = remote_id(svc)?;
+            Ok(Some(one_time_login_url(server, u).await?))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_login_url_fields() {
+        assert_eq!(
+            login_url_from_response(&json!({
+                "details": "https://h:2222/CMD_LOGIN_URL?hash=x"
+            }))
+            .as_deref(),
+            Some("https://h:2222/CMD_LOGIN_URL?hash=x")
+        );
+        assert_eq!(
+            login_url_from_response(&json!({
+                "url": "http://panel/CMD_LOGIN_URL?hash=y"
+            }))
+            .as_deref(),
+            Some("http://panel/CMD_LOGIN_URL?hash=y")
+        );
+        assert!(login_url_from_response(&json!({"details": "not-a-url"})).is_none());
     }
 }
